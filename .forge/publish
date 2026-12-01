@@ -27,6 +27,7 @@ from pathlib import Path
 PREFIX = "Rbt.ImageEdit"
 PROJECTS = [
     "src/Rbt.ImageEdit/Rbt.ImageEdit.fsproj",
+    "src/Rbt.ImageEdit.App/Rbt.ImageEdit.App.fsproj",
 ]
 
 

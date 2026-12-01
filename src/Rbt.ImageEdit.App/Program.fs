@@ -613,7 +613,7 @@ let private selfTest (loaded: Layer) : int =
 let main argv =
     let args = Array.toList argv
     let docPath = args |> List.tryFind (fun a -> a.EndsWith(".imed", StringComparison.OrdinalIgnoreCase))
-                       |> Option.defaultWith (fun () -> let local = "docs/compose.imed" in if File.Exists local then local else Path.Combine(__SOURCE_DIRECTORY__, "../../", local))
+                       |> Option.defaultWith (fun () -> Path.Combine(AppContext.BaseDirectory, "docs", "compose.imed"))
     let document = DocumentFile.load docPath
     if List.contains "--selftest" args then selfTest document.Root else
     let shot = match args with "--shot" :: p :: _ -> Some p | _ -> None
