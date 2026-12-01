@@ -69,7 +69,8 @@ let cycleBlend i root =
          | Folder (n, vi, o, content) ->
              let cur = contentBlend content
              let inner = match content with Blended (_, c) -> c | c -> c
-             let next = blendModes.[(List.findIndex ((=) cur) blendModes + 1) % blendModes.Length]
+             let position = List.tryFindIndex ((=) cur) blendModes |> Option.defaultValue -1
+             let next = blendModes.[(position + 1) % blendModes.Length]
              let content' = if next = Normal then inner else Blended(next, inner)
              Folder(n, vi, o, content')
          | k -> k)
@@ -103,8 +104,8 @@ let setTranslate (idx: int) (tx: float) (ty: float) (root: Layer) : Layer =
     mapChild idx
         (function
          | Folder (n, vi, o, content) ->
-             let baseContent = match content with Placed (inner, _) -> inner | c -> c
-             Folder(n, vi, o, Placed(baseContent, { M = Matrix3x2.translate tx ty; Opacity = 1.0 }))
+             let inner, xf = match content with Placed (inner, xf) -> inner, xf | other -> other, idXf2
+             Folder(n, vi, o, Placed(inner, { xf with M = { xf.M with DX = tx; DY = ty } }))
          | k -> k)
         root
 

@@ -74,7 +74,7 @@ module Sexp =
         else Color.rgb 255uy 255uy 255uy
 
     /// auto-detect a flat Param from a value sexp (for adjustment params).
-    let private toParam ctx sx : Param =
+    let rec private toParam ctx sx : Param =
         match deref ctx sx with
         | SStr s -> PStr s
         | SAtom a when a.StartsWith "#" -> PColor(vcolor ctx (SAtom a))
@@ -84,7 +84,7 @@ module Sexp =
             match Double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture) with
             | true, v -> PFloat v
             | _ -> PStr a
-        | SList xs -> PList(xs |> List.map (fun x -> match Double.TryParse((match deref ctx x with SAtom a -> a | _ -> ""), NumberStyles.Float, CultureInfo.InvariantCulture) with true, v -> PFloat v | _ -> PStr "0"))
+        | SList xs -> PList(List.map (toParam ctx) xs)
     let private kwParams ctx (kw: Map<string, Sx>) (drop: string list) : Params =
         kw |> Map.filter (fun k _ -> not (List.contains k drop)) |> Map.map (fun _ v -> toParam ctx v)
 
@@ -149,9 +149,17 @@ module Sexp =
     and buildPlace ctx (kw: Map<string, Sx>) (child: Layer) : Layer =
         let g k def = match Map.tryFind k kw with Some v -> vfloat ctx v | None -> def
         let x, y, s, rot, op = g "x" 0.0, g "y" 0.0, g "scale" 1.0, g "rot" 0.0, g "opacity" 1.0
-        let cx, cy = float ctx.W / 2.0, float ctx.H / 2.0
-        let core = aboutPivot cx cy (Matrix3x2.multiply (Matrix3x2.scale s s) (Matrix3x2.rotate rot))
-        Placed(child, { M = Matrix3x2.multiply core (Matrix3x2.translate x y); Opacity = op })
+        let matrix =
+            match Map.tryFind "matrix" kw with
+            | Some(SList [a; b; c; d; e; f]) ->
+                { M11 = vfloat ctx a; M12 = vfloat ctx b; M21 = vfloat ctx c
+                  M22 = vfloat ctx d; DX = vfloat ctx e; DY = vfloat ctx f }
+            | Some _ -> failwith "sexp: :matrix requires six numbers"
+            | None ->
+                let cx, cy = float ctx.W / 2.0, float ctx.H / 2.0
+                let core = aboutPivot cx cy (Matrix3x2.multiply (Matrix3x2.scale s s) (Matrix3x2.rotate rot))
+                Matrix3x2.multiply core (Matrix3x2.translate x y)
+        Placed(child, { M = matrix; Opacity = op })
 
     and buildRect ctx sx : Rect =
         match deref ctx sx with
@@ -160,15 +168,21 @@ module Sexp =
         | _ -> rect 0.0 0.0 (float ctx.W) (float ctx.H)
 
     and buildShape ctx head (pos: Sx list) (kw: Map<string, Sx>) : Layer =
-        let fill = match Map.tryFind "fill" kw with Some c -> Solid(vcolor ctx c) | None -> Solid Color.white
+        let fill =
+            match Map.tryFind "fill" kw with
+            | Some(SList(SAtom ("linear" | "radial" as kind) :: args)) -> buildGradient ctx kind args
+            | Some c -> Solid(vcolor ctx c)
+            | None -> Solid Color.white
         let segs =
             match head with
             | "rect" -> rectPath (rect (vfloat ctx pos.[0]) (vfloat ctx pos.[1]) (vfloat ctx pos.[2]) (vfloat ctx pos.[3]))
             | "roundrect" -> Raster.roundedRectPath (rect (vfloat ctx pos.[0]) (vfloat ctx pos.[1]) (vfloat ctx pos.[2]) (vfloat ctx pos.[3])) (vfloat ctx pos.[4] * 1.0<px>)
             | "circle" -> let r = vfloat ctx pos.[2] in Raster.ellipsePath (vfloat ctx pos.[0]) (vfloat ctx pos.[1]) r r
             | "ellipse" -> Raster.ellipsePath (vfloat ctx pos.[0]) (vfloat ctx pos.[1]) (vfloat ctx pos.[2]) (vfloat ctx pos.[3])
+            | "shape" when kw.ContainsKey "d" -> SvgPath.parse (vstr ctx kw.["d"])
             | _ -> rectPath (rect 0.0 0.0 (float ctx.W) (float ctx.H))
-        Shape(segs, fill, NonZero)
+        let rule = if Map.tryFind "rule" kw |> Option.map (vsym ctx) = Some "evenodd" then EvenOdd else NonZero
+        Shape(segs, fill, rule)
 
     and buildText ctx (pos: Sx list) (kw: Map<string, Sx>) : Layer =
         let str = match pos with p :: _ -> vstr ctx p | [] -> (kw |> Map.tryFind "text" |> Option.map (vstr ctx) |> Option.defaultValue "")
@@ -276,3 +290,18 @@ module Sexp =
 
     let loadDoc (text: string) : ImageConfig * Layer =
         loadDocWith (fun path -> { Path = path; Fb = Image.loadCached path }) text
+
+    /// Read on-disk media relative to its document. Existing examples use project-root-relative
+    /// assets from docs/ or demos/; older callers also use paths relative to the working directory.
+    let loadFileWithFont resolveFont (path: string) =
+        let directory = IO.Path.GetDirectoryName(IO.Path.GetFullPath path)
+        let asset name =
+            let local = IO.Path.GetFullPath(name, directory)
+            if IO.File.Exists local then local
+            else
+                let sibling = IO.Path.GetFullPath(name, IO.Path.Combine(directory, ".."))
+                if IO.File.Exists sibling then sibling else IO.Path.GetFullPath name
+        let image name = let full = asset name in { Path = full; Fb = Image.loadCached full }
+        loadDocWithAssets image (asset >> resolveFont) (IO.File.ReadAllText path)
+
+    let loadFile path = loadFileWithFont Font.load path

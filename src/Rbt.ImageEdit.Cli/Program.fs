@@ -6,15 +6,14 @@ module Rbt.ImageEdit.Cli.Program
 //   imageedit --catalog                      list the adjustment vocabulary (for the LLM/chat)
 
 open System
-open System.IO
 open Rbt.ImageEdit
 
 [<EntryPoint>]
 let main argv =
     match Array.toList argv with
     | "--diff" :: a :: b :: _ ->
-        let _, la = Sexp.loadDoc (File.ReadAllText a)
-        let _, lb = Sexp.loadDoc (File.ReadAllText b)
+        let _, la = Sexp.loadFile a
+        let _, lb = Sexp.loadFile b
         match diff la lb with
         | [] -> printfn "(no changes)"
         | lines -> lines |> List.iter (printfn "%s")
@@ -24,7 +23,7 @@ let main argv =
         0
     | docPath :: rest ->
         let outOverride = match rest with "--out" :: o :: _ -> Some o | _ -> None
-        let cfg, root = Sexp.loadDoc (File.ReadAllText docPath)
+        let cfg, root = Sexp.loadFile docPath
         let sw = Diagnostics.Stopwatch.StartNew()
         let outp = Export.renderToFile cfg root outOverride
         printfn "wrote %s — %dx%d in %.2fs" outp cfg.W cfg.H sw.Elapsed.TotalSeconds

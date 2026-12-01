@@ -2,20 +2,20 @@ module Rbt.ImageEdit.App.Program
 
 open System
 open System.IO
-open System.Diagnostics
 open System.Collections.Generic
 open Rbt.Renderer
 open Rbt.ImageEdit
 open Wisp.Reactive
 open Wisp.Layout
 open Wisp.Widgets
-open Wisp.Theme
+open Wisp.Tk86Menus
+open Wisp.Tk86FilePicker
 open Rbt.ImageEdit.App
 open Rbt.ImageEdit.App.History
 
-// The atrium chrome now lives in the Wisp library (shared with the PDF viewer); `Ui` aliases it so the
-// existing `Ui.*` references resolve unchanged.
-module Ui = Wisp.Atrium
+module Controls = Wisp.Tk86Controls
+module Forms = Wisp.Tk86Forms
+module Surfaces = Wisp.Tk86Surfaces
 
 // ── adjustment catalogue (drives the toolbar + dialogs) ──
 type ParamSpec = { Key: string; Label: string; Min: float; Max: float; Default: float }
@@ -93,7 +93,7 @@ type AppState(cfg: Sexp.ImageConfig, initialDoc: Layer, headless: bool) =
     let zoom = signal 1.0
     let panX = signal 0.0
     let panY = signal 0.0
-    let selected = signal -1
+    let selected = signal 0
     let currentTool = signal HandTool
     let pickedColor = signal Color.white
     let shapeColor = signal (Color.rgb 232uy 88uy 88uy)
@@ -112,7 +112,6 @@ type AppState(cfg: Sexp.ImageConfig, initialDoc: Layer, headless: bool) =
                 Text = "Hi - tell me how to edit the image. Try 'make it vintage', 'boost saturation', or 'add a vignette'."
                 Ok = true; Details = []; Snapshot = None } ]
     let chatInput = signal ""
-    let menuOpen = signal -1
 
     // Render the whole scene scaled into a `maxDim`-capped framebuffer (display res, not full res).
     let renderInto (doc: Layer) (maxDim: int) : Framebuffer =
@@ -135,7 +134,9 @@ type AppState(cfg: Sexp.ImageConfig, initialDoc: Layer, headless: bool) =
         elif headless then currentFb.Value <- Some(renderInto d 1400)
         else service.Request(d, (if previewSig.Peek().IsSome then 760 else 1100))) |> ignore
 
-    let bump () = histTick.Value <- histTick.Peek() + 1
+    let bump () =
+        selected.Value <- min (selected.Peek()) (max 0 (Doc.layerCount (docSig.Peek()) - 1))
+        histTick.Value <- histTick.Peek() + 1
     let closeDialog () =
         dialogDisposer (); dialogDisposer <- ignore
         previewSig.Value <- None
@@ -181,7 +182,6 @@ type AppState(cfg: Sexp.ImageConfig, initialDoc: Layer, headless: bool) =
     member _.Undo() = if history.Undo() then docSig.Value <- history.CurrentDoc; bump ()
     member _.Redo() = if history.Redo() then docSig.Value <- history.CurrentDoc; bump ()
     member _.JumpTo(id) = history.JumpTo id; docSig.Value <- history.CurrentDoc; bump ()
-    member _.Export() = Export.renderToFile cfg (docSig.Peek()) (Some "out/editor-export.png") |> ignore
 
     /// Open an adjustment dialog on a layer; a live-preview effect updates the canvas as params change.
     member _.OpenDialog(spec: AdjSpec, layerIdx: int) =
@@ -228,7 +228,6 @@ type AppState(cfg: Sexp.ImageConfig, initialDoc: Layer, headless: bool) =
 
     member _.ChatLog = chatLog
     member _.ChatInput = chatInput
-    member _.MenuOpen = menuOpen
     /// Send a chat instruction: the mini-agent edits the doc, the turn records the resulting snapshot
     /// (+ AST diff), and the edit is committed to the undo history.
     member _.SendChat() =
@@ -253,96 +252,27 @@ type AppState(cfg: Sexp.ImageConfig, initialDoc: Layer, headless: bool) =
     /// WITHOUT altering the conversation — the chat and document histories are decoupled.
     member _.RestoreChat(snap: Layer) = history.Push(snap, "revert to chat"); docSig.Value <- snap; bump ()
 
-    member this.OnKey (kc: int) (shift: bool) (ctrl: bool) (_alt: bool) =
-        match kc with
-        | 9 -> this.CloseDialog()                                      // Escape
-        | 52 when ctrl -> if shift then this.Redo() else this.Undo()   // Ctrl(+Shift)+Z
-        | 29 when ctrl -> this.Redo()                                  // Ctrl+Y
-        | _ -> ()
-
-// ── UI (Atrium · flat blue-glass surface, hairline-divided sections) ──
-let private colorChip (sg: Signal<Color>) (onClick: unit -> unit) : Element =
-    clickable onClick (canvas 24.0 16.0 (fun x y w h -> Ui.wellCmds x y w h 3.0 @ [ FillRoundedRect(rect (x + 2.0) (y + 2.0) (w - 4.0) (h - 4.0), 2.0<px>, sg.Peek()) ]))
-
-let private shapePalette =
-    [ Color.rgb 232uy 88uy 88uy; Color.rgb 80uy 184uy 120uy; Color.rgb 74uy 132uy 224uy
-      Color.rgb 240uy 196uy 72uy; Color.white; Color.rgb 40uy 44uy 54uy ]
-
-/// Cycle a colour signal through the palette (click-to-change for the inline colour chips).
-let private cycleColor (sg: Signal<Color>) =
-    let i = shapePalette |> List.tryFindIndex (fun c -> c = sg.Peek()) |> Option.defaultValue -1
-    sg.Value <- shapePalette.[(i + 1) % shapePalette.Length]
-
-// ── menu bar (Atrium) ────────────────────────────────────
-let private menuDefs (s: AppState) : (string * (string * (unit -> unit)) list) list =
-    let sel () = if s.Selected.Peek() >= 0 then s.Selected.Peek() else 0
-    [ "File",   [ "Export PNG", (fun () -> s.Export()) ]
-      "Edit",   [ "Undo", (fun () -> s.Undo()); "Redo", (fun () -> s.Redo())
-                  "Duplicate layer", (fun () -> let i = sel () in if i >= 0 then s.Apply(Doc.duplicateLayer i, "duplicate layer")) ]
-      "Filter", [ for spec in adjustments -> spec.Title, (fun () -> s.OpenDialog(spec, sel ())) ]
-      "View",   [ "Zoom in",  (fun () -> s.Zoom.Value <- min 8.0 (s.Zoom.Peek() * 1.25))
-                  "Zoom out", (fun () -> s.Zoom.Value <- max 0.1 (s.Zoom.Peek() / 1.25))
-                  "Fit",      (fun () -> s.Zoom.Value <- 1.0; s.PanX.Value <- 0.0; s.PanY.Value <- 0.0) ] ]
-
-let private menuTitleW (title: string) : float = Text.measureWidth (Font.regular ()) 13.0 title + 18.0  // padXY 9
-
-let private menuBar (s: AppState) : Element =
-    let ms = menuDefs s
-    heightBox 28.0
-        (padXY (Ui.pad - 9.0) 0.0
-            (rowA MStart CCenter 0.0
-                [ for i in 0 .. ms.Length - 1 ->
-                    let title = fst ms.[i]
-                    let hov = signal false
-                    hoverable (fun e -> hov.Value <- e; if e && s.MenuOpen.Peek() >= 0 then s.MenuOpen.Value <- i)
-                        (clickable (fun () -> s.MenuOpen.Value <- (if s.MenuOpen.Peek() = i then -1 else i))
-                            (Ui.surfaceBox
-                                (fun x y w h ->
-                                    if s.MenuOpen.Peek() = i then Ui.controlCmds x y w h Ui.radius
-                                    elif hov.Peek() then [ FillRoundedRect(rect x y w h, Ui.radius * 1.0<px>, Ui.P.sel) ]
-                                    else [])
-                                (padXY 9.0 4.0 (text 13.0 Ui.P.text title)))) ]))
-
-let private menuOverlay (s: AppState) : Element =
-    dyn (fun () -> s.MenuOpen.Value)
-        (fun () ->
-            let i = s.MenuOpen.Peek()
-            if i < 0 then Ui.blank ()
-            else
-                let ms = menuDefs s
-                let _, items = ms.[i]
-                let xoff = (Ui.pad - 9.0) + List.sumBy menuTitleW [ for j in 0 .. i - 1 -> fst ms.[j] ]
-                stack [
-                    pointerRegion (fun k _ _ -> match k with Down -> s.MenuOpen.Value <- -1 | _ -> ()) (fill (Color.rgba 0uy 0uy 0uy 0uy))
-                    offset xoff 28.0
-                        (fixedWidth 196.0
-                            (Ui.surfaceBox (fun x y w h -> Ui.modalCmds x y w h Ui.radius)
-                                (padding 5.0
-                                    (columnA MStart CStretch 1.0
-                                        [ for (lbl, act) in items ->
-                                            let hov = signal false
-                                            hoverable (fun e -> hov.Value <- e)
-                                                (clickable (fun () -> act (); s.MenuOpen.Value <- -1)
-                                                    (Ui.surfaceBox (fun x y w h -> if hov.Peek() then [ FillRoundedRect(rect x y w h, Ui.radius * 1.0<px>, Ui.P.sel) ] else [])
-                                                        (padXY 9.0 5.0 (text 12.5 Ui.P.text lbl)))) ]))))
-                ])
-
-/// Top bar: title, the tool row, and primary actions — flush on the surface, a hairline below.
-let private topBar (s: AppState) : Element =
-    let tools =
-        [ MoveTool, Ui.Glyph.move; HandTool, Ui.Glyph.hand; TextTool, Ui.Glyph.text2
-          ShapeTool, Ui.Glyph.shape; GradientTool, Ui.Glyph.gradient; PickTool, Ui.Glyph.dropper ]
-    heightBox 44.0
-        (padXY Ui.pad 0.0
-            (rowA MStart CCenter Ui.gap
-                ([ textBold 15.0 Ui.P.text "Rbt.ImageEdit"
-                   Ui.vdivider ()
-                   yield! [ for (t, g) in tools -> Ui.toolBtn g (fun () -> s.CurrentTool.Peek() = t) (fun () -> s.CurrentTool.Value <- t) ]
-                   expanded 1 (Ui.blank ())
-                   Ui.btn "Undo" (fun () -> s.Undo())
-                   Ui.btn "Redo" (fun () -> s.Redo())
-                   Ui.btn "Fit" (fun () -> s.Zoom.Value <- 1.0; s.PanX.Value <- 0.0; s.PanY.Value <- 0.0)
-                   Ui.btnPrimary "Export" (fun () -> s.Export()) ])))
+let private ink = Color.rgb 30uy 40uy 46uy
+let private slate = Color.rgb 42uy 53uy 60uy
+let private accent = Color.rgb 255uy 200uy 86uy
+let private enabled () = false
+let private button name disabled action = Controls.button (fun () -> name) disabled action
+let private btn name action = (button name enabled action).Element
+let private label s = Surfaces.label (fun () -> s)
+let private heading s = padXY 3. 3. (textBold 13. ink s)
+let private gap () = expanded 1 (canvas 1. 1. (fun _ _ _ _ -> []))
+let private fit (s:AppState) () = batch (fun () -> s.Zoom.Value <- 1.; s.PanX.Value <- 0.; s.PanY.Value <- 0.)
+let private zoomBy (s:AppState) factor () = s.Zoom.Value <- Math.Clamp(s.Zoom.Peek()*factor, 0.1, 8.)
+let private radio name choice (sg:Signal<_>) =
+    (Forms.radio (fun () -> name) choice (fun () -> sg.Value) enabled (fun v -> sg.Value <- v)).Element
+let private scale length mn mx step value changed = (Forms.scale length mn mx step value enabled changed).Element
+let private colorPicker (sg:Signal<Color>) =
+    (Forms.colorChooser
+        (fun () -> let c = sg.Value in (int c.R <<< 16) ||| (int c.G <<< 8) ||| int c.B) enabled
+        (fun rgb -> sg.Value <- Color.rgb (byte (rgb >>> 16)) (byte (rgb >>> 8)) (byte rgb))).Element
+let private entry columns value submit =
+    let key sym _ _ _ _ _ = if sym = 0xff0du || sym = 0xff8du then submit (); true else false
+    (Controls.entryWithKeys columns value enabled key ignore).Control.Element
 
 let private canvasView (s: AppState) : Element =
     let vp = ref (0.0, 0.0, 1.0)                  // localLeft, localTop, scale
@@ -381,7 +311,9 @@ let private canvasView (s: AppState) : Element =
             | Up -> ()
         | TextTool ->
             (match kind with
-             | Down -> s.Apply(Doc.appendLayer "text" (Doc.textLayerEx docX docY (s.TextValue.Peek()) (s.TextSize.Peek()) (s.TextColor.Peek()) (s.TextBold.Peek())), "add text")
+             | Down ->
+                 s.Apply(Doc.appendLayer "text" (Doc.textLayerEx docX docY (s.TextValue.Peek()) (s.TextSize.Peek()) (s.TextColor.Peek()) (s.TextBold.Peek())), "add text")
+                 s.Selected.Value <- Doc.layerCount (s.Doc.Peek()) - 1
              | _ -> ())
         | ShapeTool | GradientTool ->
             match kind with
@@ -396,7 +328,8 @@ let private canvasView (s: AppState) : Element =
                         | GradientTool -> Doc.gradientLayer r (s.GradStart.Peek()) (s.GradEnd.Peek()) (s.GradDir.Peek() = 0), "gradient"
                         | _ when s.ShapeKind.Peek() = 1 -> Doc.shapeEllipseLayer r (s.ShapeColor.Peek()), "ellipse"
                         | _ -> Doc.shapeRectLayer r (s.ShapeColor.Peek()), "shape"
-                    s.Apply(Doc.appendLayer name layer, "add " + name))
+                    s.Apply(Doc.appendLayer name layer, "add " + name)
+                    s.Selected.Value <- Doc.layerCount (s.Doc.Peek()) - 1)
                 band.Value <- None
         | PickTool -> (match kind with Down -> s.SamplePixel(docX, docY) | _ -> ())
     let el =
@@ -408,254 +341,235 @@ let private canvasView (s: AppState) : Element =
                 let tt = (h - dh) / 2.0 + s.PanY.Peek()
                 vp.Value <- (ll, tt, scale)
                 cvSize.Value <- (w, h)
-                let bg = [ FillRect(rect x y w h, Ui.P.canvasBg) ]
+                let bg = FillRect(rect x y w h, slate)
                 let img =
                     match s.Fb.Peek() with
                     | Some f -> [ DrawImage(f, rect 0.0 0.0 (float f.W) (float f.H), rect (x + ll) (y + tt) dw dh, true) ]
                     | None -> []
                 let rb =
                     match band.Value with
-                    | Some(bx, by, bw, bh) -> [ StrokeRect(rect (x + bx) (y + by) bw bh, Ui.P.accent, 1.5<px>) ]
+                    | Some(bx, by, bw, bh) -> [ StrokeRect(rect (x + bx) (y + by) bw bh, accent, 1.5<px>) ]
                     | None -> []
-                bg @ img @ rb))
+                bg :: [ Cmd.Clip(Core.rectPath (rect x y w h), NonZero, img @ rb) ]))
     el.OnScroll <- Some(fun dy ->
         s.Zoom.Value <- max 0.1 (min 8.0 (s.Zoom.Peek() * (if dy > 0.0 then 1.1 else 1.0 / 1.1)))
         clampPan ())
     el
 
-// Rows are reused by index across edits, so every control reads LIVE state (by index) rather than a
-// captured snapshot — otherwise toggling a value would leave the reused row showing the stale one.
-let private layerRow (s: AppState) (idx: int) : Element =
-    let info () = Doc.layers (s.Doc.Value) |> List.tryFind (fun l -> l.Index = idx)
-    let vis () = match info () with Some l -> l.Visible | None -> true
-    let name () = match info () with Some l -> (if l.Name.Length > 18 then l.Name.[..16] + "…" else l.Name) | None -> ""
-    let blend () = match info () with Some l -> l.Blend | None -> "normal"
-    let opac () = match info () with Some l -> l.Opacity | None -> 1.0
-    clickable (fun () -> s.Selected.Value <- idx)
-        (Ui.surfaceBox (fun x y w h -> if s.Selected.Peek() = idx then [ FillRoundedRect(rect x y w h, Ui.radius * 1.0<px>, Ui.P.sel) ] else [])
-            (padXY 8.0 4.0
-                (rowA MStart CCenter Ui.gap [
-                    Ui.checkbox vis (fun () -> s.Apply(Doc.setVisible idx (not (vis ())), "visibility"))
-                    expanded 1 (textf 12.5 Ui.P.text false name)
-                    Ui.selectChip blend (fun () -> s.Apply(Doc.cycleBlend idx, "blend"))
-                    Ui.slider 52.0 0.0 1.0 opac (fun v -> s.ApplyLive(Doc.setOpacity idx v, "opacity"))
-                ])))
+let private toolOptions (s:AppState) =
+    let opts =
+        dyn (fun () -> s.CurrentTool.Value) (fun () ->
+            let tools =
+                match s.CurrentTool.Peek() with
+                | HandTool ->
+                    [label "Magnification"; btn "−" (zoomBy s 0.8); Surfaces.label (fun () -> sprintf "%.0f%%" (s.Zoom.Value*100.))
+                     btn "+" (zoomBy s 1.25); btn "Fit" (fit s); label "Drag to pan when zoomed in."]
+                | MoveTool ->
+                    [label "Drag the selected layer."; btn "Reset position" (fun () -> s.Apply(Doc.setTranslate (s.Selected.Peek()) 0. 0., "reset position"))]
+                | TextTool ->
+                    [label "Caption"; entry 16 s.TextValue ignore; label "Size"
+                     scale 110 8. 200. 1. (fun () -> s.TextSize.Value) (fun v -> s.TextSize.Value <- v)
+                     (Controls.checkbutton (fun () -> "Bold") enabled s.TextBold).Element; colorPicker s.TextColor
+                     label "Click the canvas to place text."]
+                | ShapeTool ->
+                    [radio "Rectangle" 0 s.ShapeKind; radio "Ellipse" 1 s.ShapeKind; label "Fill"; colorPicker s.ShapeColor
+                     label "Drag across the canvas to draw."]
+                | GradientTool ->
+                    [label "From"; colorPicker s.GradStart; label "To"; colorPicker s.GradEnd
+                     radio "Horizontal" 0 s.GradDir; radio "Vertical" 1 s.GradDir; label "Drag to fill a region."]
+                | PickTool ->
+                    [label "Sample"; canvas 32. 18. (fun x y w h -> [FillRect(rect x y w h,s.PickedColor.Peek())])
+                     Surfaces.label (fun () -> let c = s.PickedColor.Value in sprintf "#%02X%02X%02X" c.R c.G c.B)
+                     label "Click an image pixel to sample its color."]
+            toolbar tools)
+    opts
 
-let private layersList (s: AppState) : Element =
-    scrollView (signal 0.0)
-        (forEachCol Ui.rowGap CStretch
-            (fun () -> s.HistTick.Value |> ignore; s.Selected.Value |> ignore; Doc.layers (s.Doc.Peek()))
-            (fun li -> li.Index)
-            (fun li -> layerRow s li.Index))
+let private assistantPanel (s:AppState) =
+    let bubble (e:ChatEntry) =
+        let wrap str = Wisp.Atrium.wrapText 13. ink str
+        let role = match e.Role with RYou -> "You" | RAssistant -> "Assistant" | RTool -> "Edit" | RStatus -> "Status"
+        let details = signal false
+        Surfaces.frame Surfaces.Sunken (padding 7. (columnA MStart CStretch 5. [
+            textBold 12. ink role
+            if e.Title <> "" then wrap e.Title
+            wrap e.Text
+            if not e.Details.IsEmpty then
+                (Controls.checkbutton (fun () -> "Show changes") enabled details).Element
+                Wisp.Layout.show (fun () -> details.Value) (fun () -> columnA MStart CStretch 3. [for d in e.Details -> wrap d])
+            match e.Snapshot with Some snap -> btn "Restore this version" (fun () -> s.RestoreChat snap) | None -> () ]))
+    columnA MStart CStretch 7. [
+        heading "Local editing assistant"
+        expanded 1 (scrollView (signal 0.) (forEachCol 6. CStretch (fun () -> s.ChatLog.Value |> List.indexed) fst (snd >> bubble)))
+        rowA MStart CCenter 4. [expanded 1 (entry 22 s.ChatInput s.SendChat); btn "Send" s.SendChat] ]
 
-let private adjustGrid (s: AppState) : Element =
-    let onSel () = if s.Selected.Peek() >= 0 then s.Selected.Peek() else 0
-    let short (spec: AdjSpec) = if spec.Name = "temperature" then "Temp" else spec.Title
-    columnA MStart CStretch 5.0
-        [ for chunk in adjustments |> List.chunkBySize 3 ->
-            rowA MStart CCenter 5.0
-                ([ for spec in chunk -> expanded 1 (Ui.btnSm (short spec) (fun () -> s.OpenDialog(spec, onSel ())))
-                   for _ in 1 .. (3 - chunk.Length) -> expanded 1 (Ui.blank ()) ]) ]
+let private inspector (s:AppState) adjust =
+    let info = memo (fun () -> Doc.layers s.Doc.Value)
+    let count () = (info.Value).Length
+    let selection () = s.Selected.Value
+    let layer () = info.Value |> List.tryFind (fun l -> l.Index = selection ())
+    let edit fn name = s.Apply(fn (selection ()), name)
+    let move direction () =
+        let i = selection ()
+        batch (fun () -> s.Apply(Doc.moveLayer i (i+direction), "reorder layer"); s.Selected.Value <- i+direction)
+    let layerButton name disable action = (button name disable action).Element
+    let browser rows current choose =
+        let labels = memo rows
+        let scroll = Wisp.Tk86Workspace.scrollModel ()
+        let selected = signal -1
+        effect (fun () -> selected.Value <- current ()) |> ignore
+        let list =
+            Wisp.Tk86Workspace.rowList 21 (fun () -> Array.length labels.Value) selected scroll
+                (fun r i y _ _ -> r.Text(6, y+2+Wisp.Tk86Raster.ascent, labels.Peek().[i], 0))
+                (fun index _ -> choose index)
+        Wisp.Tk86Workspace.scrolled None (Some scroll) list
+    let layers =
+        browser (fun () -> info.Value |> List.map (fun l -> (if l.Visible then "" else "[hidden] ") + l.Name) |> Array.ofList)
+                (fun () -> count () - 1 - selection ())
+                (fun row -> s.Selected.Value <- count () - 1 - row)
+    let history =
+        browser (fun () ->
+                    s.HistTick.Value |> ignore
+                    s.History.Nodes |> List.map (fun n -> sprintf "%s%02d   %s" (String.replicate (s.History.Depth n.Id) "  ") n.Id n.Label) |> Array.ofList)
+                (fun () -> s.HistTick.Value |> ignore; s.History.CurrentId) s.JumpTo
+    let selectedTools =
+        rowA MStart CCenter 4. [
+            (Controls.button (fun () -> if layer () |> Option.exists (fun l -> l.Visible) then "Hide" else "Show") enabled
+                (fun () -> layer () |> Option.iter (fun l -> edit (fun i -> Doc.setVisible i (not l.Visible)) "visibility"))).Element
+            (Controls.button (fun () -> layer () |> Option.map (fun l -> l.Blend) |> Option.defaultValue "Blend") enabled
+                (fun () -> edit Doc.cycleBlend "blend")).Element
+            label "Opacity"
+            expanded 1 (scale 78 0. 1. 0.01 (fun () -> layer () |> Option.map (fun l -> l.Opacity) |> Option.defaultValue 1.)
+                            (fun v -> s.ApplyLive(Doc.setOpacity (selection ()) v, "opacity"))) ]
+    columnA MStart CStretch 5. [
+        heading "Layers  /  front to back"
+        expanded 3 layers
+        rowA MStart CCenter 3. [
+            btn "Add" (fun () ->
+                let r = rect (float s.Cfg.W * 0.3) (float s.Cfg.H * 0.3) (float s.Cfg.W * 0.4) (float s.Cfg.H * 0.4)
+                s.Apply(Doc.appendLayer "shape" (Doc.shapeRectLayer r (s.ShapeColor.Peek())), "add layer")
+                s.Selected.Value <- count () - 1)
+            layerButton "Up" (fun () -> selection () >= count ()-1) (move 1)
+            layerButton "Down" (fun () -> selection () <= 0) (move -1)
+            layerButton "Delete" (fun () -> count () < 2) (fun () ->
+                let i = selection ()
+                batch (fun () -> s.Apply(Doc.removeLayer i, "delete layer"); s.Selected.Value <- min i (count ()-1))) ]
+        selectedTools
+        heading "Adjustments"
+        for chunk in List.chunkBySize 3 adjustments do
+            rowA MStart CCenter 2. [
+                for a in chunk -> expanded 1 (btn (if a.Name = "temperature" then "Temp" else a.Title) (fun () -> adjust a))
+                for _ in chunk.Length .. 2 -> gap () ]
+        heading "Document history"
+        expanded 2 history ]
 
-let private historyList (s: AppState) : Element =
-    scrollView (signal 0.0)
-        (forEachCol Ui.rowGap CStretch
-            (fun () -> s.HistTick.Value |> ignore; s.History.Nodes)
-            (fun n -> n.Id)
-            (fun n ->
-                clickable (fun () -> s.JumpTo n.Id)
-                    (Ui.surfaceBox (fun x y w h -> if s.History.CurrentId = n.Id then [ FillRoundedRect(rect x y w h, Ui.radius * 1.0<px>, Ui.P.sel) ] else [])
-                        (padXY 8.0 5.0
-                            (textf 12.0 Ui.P.text false
-                                (fun () -> sprintf "%s%d · %s" (String.replicate (s.History.Depth n.Id) "  ") n.Id n.Label))))))
-
-// ── layers section (with layer-op buttons in the header) ──
-let private layersSection (s: AppState) : Element =
-    let sel () = s.Selected.Peek()
-    let count () = Doc.layerCount (s.Doc.Peek())
-    padding Ui.pad
-        (columnA MStart CStretch Ui.gap [
-            rowA MStart CCenter 3.0 [
-                expanded 1 (Ui.sectionLabel "Layers")
-                Ui.iconBtn Ui.Glyph.plus (fun () -> s.Apply(Doc.appendLayer "layer" (Doc.shapeRectLayer (rect 120.0 120.0 (float s.Cfg.W * 0.4) (float s.Cfg.H * 0.4)) (s.ShapeColor.Peek())), "add layer"))
-                Ui.iconBtn Ui.Glyph.up (fun () -> let i = sel () in if i >= 0 && i < count () - 1 then (s.Apply(Doc.moveLayer i (i + 1), "move up"); s.Selected.Value <- i + 1))
-                Ui.iconBtn Ui.Glyph.down (fun () -> let i = sel () in if i > 0 then (s.Apply(Doc.moveLayer i (i - 1), "move down"); s.Selected.Value <- i - 1))
-                Ui.iconBtn Ui.Glyph.trash (fun () -> let i = sel () in if i >= 0 && count () > 1 then (s.Apply(Doc.removeLayer i, "delete layer"); s.Selected.Value <- -1))
-            ]
-            expanded 1 (layersList s)
-        ])
-
-// ── chat / assistant pane (chatkit entry model rendered in atrium) ──
-/// One chat entry. User = right-aligned accent bubble; Assistant = control bubble; Status = dim line;
-/// Tool = a collapsible tool-call card (status dot + name + a disclosure to its diff, plus the
-/// dual-time-travel "restore" affordance).
-let private chatBubble (s: AppState) (e: ChatEntry) : Element =
-    match e.Role with
-    | RStatus -> rowA MCenter CCenter 0.0 [ text 11.0 Ui.P.mute e.Text ]
-    | RYou ->
-        rowA MEnd CCenter 0.0
-            [ Ui.surfaceBox (fun x y w h -> Ui.accentCmds x y w h Ui.radius) (padXY 9.0 6.0 (Ui.wrapText 12.5 Ui.P.accentText e.Text)) ]
-    | RAssistant ->
-        Ui.surfaceBox (fun x y w h -> Ui.controlCmds x y w h Ui.radius) (padXY 9.0 6.0 (Ui.wrapText 12.5 Ui.P.text e.Text))
-    | RTool ->
-        let opened = signal false
-        Ui.surfaceBox (fun x y w h -> Ui.controlCmds x y w h Ui.radius)
-            (padding 8.0
-                (columnA MStart CStretch 4.0
-                    [ clickable (fun () -> opened.Value <- not (opened.Peek()))
-                        (rowA MStart CStart 6.0
-                            [ padXY 0.0 3.0 (Ui.statusDot (fun () -> if e.Ok then Ui.P.ok else Ui.P.warn))
-                              expanded 1 (Ui.wrapText 12.0 Ui.P.text e.Title)
-                              padXY 0.0 2.0 (canvas 12.0 12.0 (fun x y _ _ -> [ Group(Matrix3x2.translate x y, 1.0, (if opened.Peek() then Ui.Glyph.chevronD else Ui.Glyph.chevronR) 12.0 Ui.P.dim) ])) ])
-                      text 10.5 Ui.P.mute e.Text
-                      show (fun () -> opened.Value)
-                        (fun () -> Ui.well (padXY 8.0 6.0 (columnA MStart CStretch 2.0 [ for d in e.Details -> Ui.wrapText 11.0 Ui.P.dim d ])))
-                      (match e.Snapshot with
-                       | Some snap -> clickable (fun () -> s.RestoreChat snap) (padXY 1.0 1.0 (text 11.0 Ui.P.accent "Restore this version"))
-                       | None -> Ui.blank ()) ]))
-
-let private chatHeader () : Element =
-    heightBox 32.0
-        (padXY Ui.pad 0.0
-            (rowA MStart CCenter 7.0
-                [ Ui.statusDot (fun () -> Ui.P.ok)
-                  text 12.5 Ui.P.text "Local Agent"
-                  expanded 1 (Ui.blank ())
-                  text 11.0 Ui.P.mute "mini" ]))
-
-let private assistantPanel (s: AppState) : Element =
-    widthBox 264.0
-        (columnA MStart CStretch 0.0
-            [ chatHeader ()
-              Ui.divider ()
-              expanded 1
-                (padding Ui.pad
-                    (scrollView (signal 0.0)
-                        (forEachCol Ui.gap CStretch
-                            (fun () -> s.ChatLog.Value |> List.indexed)
-                            (fun (i, _) -> i)
-                            (fun (_, e) -> chatBubble s e))))
-              Ui.divider ()
-              padding Ui.pad
-                (rowA MStart CCenter 6.0
-                    [ expanded 1 (Ui.textField s.ChatInput "Ask…" (fun () -> s.SendChat()))
-                      Ui.iconBtn Ui.Glyph.send (fun () -> s.SendChat()) ]) ])
-
-let private sidebar (s: AppState) : Element =
-    widthBox 312.0
-        (columnA MStart CStretch 0.0 [
-            expanded 2 (layersSection s)
-            Ui.divider ()
-            Ui.section "Adjustments" (adjustGrid s)
-            Ui.divider ()
-            expanded 2 (Ui.sectionFill "History" (historyList s))
-        ])
-
-/// The canvas viewport — the image on a neutral light backdrop, inset from the surface.
-let private canvasArea (s: AppState) : Element = padding Ui.pad (canvasView s)
-
-let private statusBar (s: AppState) : Element =
-    heightBox 26.0
-        (padXY Ui.pad 0.0
-            (rowA MStart CCenter Ui.pad [
-                Ui.labelDim (sprintf "%d × %d" s.Cfg.W s.Cfg.H)
-                textf 12.0 Ui.P.dim false (fun () -> sprintf "%.0f%%" (s.Zoom.Value * 100.0))
-                textf 12.0 Ui.P.dim false (fun () -> sprintf "%d layers" (Doc.layerCount (s.Doc.Value)))
-                expanded 1 (Ui.blank ())
-                Ui.labelDim (sprintf "%A" (s.CurrentTool.Peek()))
-            ]))
-
-let private sliderRow (lbl: string) (sg: Signal<float>) (mn: float) (mx: float) : Element =
-    rowA MStart CCenter Ui.gap [
-        sizedBox 64.0 16.0 (Ui.labelDim lbl)
-        Ui.slider 150.0 mn mx (fun () -> sg.Peek()) (fun v -> sg.Value <- v)
-        sizedBox 44.0 16.0 (textf 12.0 Ui.P.text false (fun () -> sprintf "%.2f" sg.Value))
-    ]
-let private centerRow (el: Element) : Element = rowA MCenter CCenter 0.0 [ el ]
-
-let private dialogView (s: AppState) : Element =
-    match s.DialogSig.Peek() with
-    | None -> empty
-    | Some ds ->
+let private adjustmentDialog host (s:AppState) spec =
+    s.OpenDialog(spec, s.Selected.Peek())
+    let ds = s.DialogSig.Peek().Value
+    host.ShowDialog(fun () ->
+        let controls = ResizeArray<Controls.Control>()
+        let slider title key mn mx step =
+            let sg = ds.Params.[key]
+            let slider = Forms.scale 156 mn mx step (fun () -> sg.Value) enabled (fun v -> sg.Value <- v)
+            controls.Add slider
+            rowA MStart CCenter 4. [fixedWidth 66. (label title); slider.Element; Surfaces.label (fun () -> sprintf "%.2f" sg.Value)]
         let body =
-            match ds.Spec.Kind with
-            | KCurves -> centerRow (curveEditor 240.0 ds.Points)
+            match spec.Kind with
+            | KCurves -> curveEditor 235. ds.Points
             | KLevels ->
-                columnA MStart CStretch Ui.gap [
-                    centerRow (histogram 240.0 70.0 (fun () -> s.HistogramBins()))
-                    sliderRow "Black" ds.Params.["black"] 0.0 255.0
-                    sliderRow "White" ds.Params.["white"] 0.0 255.0
-                    sliderRow "Gamma" ds.Params.["gamma"] 0.1 3.0
-                ]
-            | KSliders specs -> columnA MStart CStretch Ui.gap [ for p in specs -> sliderRow p.Label ds.Params.[p.Key] p.Min p.Max ]
-        let footer = rowA MEnd CCenter Ui.gap [ Ui.btn "Cancel" (fun () -> s.CloseDialog()); Ui.btnPrimary "Apply" (fun () -> s.ApplyDialog()) ]
-        modal (fun () -> s.CloseDialog())
-            (fixedWidth 360.0
-                (Ui.surfaceBox (fun x y w h -> Ui.modalCmds x y w h 8.0)
-                    (padding 18.0
-                        (columnA MStart CStretch 14.0 [ textBold 14.0 Ui.P.text ("Adjustment · " + ds.Spec.Title); Ui.divider (); body; footer ]))))
+                columnA MStart CCenter 7. [histogram 240. 70. s.HistogramBins; slider "Black" "black" 0. 255. 1.
+                                           slider "White" "white" 0. 255. 1.; slider "Gamma" "gamma" 0.1 3. 0.01]
+            | KSliders ps ->
+                columnA MStart CStart 6. [for p in ps -> slider p.Label p.Key p.Min p.Max (if p.Max >= 30. then 1. else 0.01)]
+        let apply () = s.ApplyDialog(); host.Dismiss()
+        let ok, cancel = button "Apply" enabled apply, button "Cancel" enabled (fun () -> s.CloseDialog(); host.Dismiss())
+        { Content = dialogCard (spec.Title + "  /  live preview") body [ok.Element; cancel.Element]
+          FocusOrder = List.ofSeq controls @ [ok;cancel]; OnAccept = Some apply; OnDismiss = s.CloseDialog })
 
-/// A thin per-tool options bar (Photoshop-style): the controls switch with the active tool.
-let private toolOptions (s: AppState) : Element =
-    let zoomLbl () = sprintf "%.0f%%" (s.Zoom.Value * 100.0)
-    heightBox 34.0
-        (padXY Ui.pad 0.0
-            (dyn (fun () -> s.CurrentTool.Value)
-                (fun () ->
-                    let r els = rowA MStart CCenter Ui.gap els
-                    match s.CurrentTool.Peek() with
-                    | HandTool ->
-                        r [ Ui.labelDim "Zoom"
-                            Ui.iconBtn Ui.Glyph.down (fun () -> s.Zoom.Value <- max 0.1 (s.Zoom.Peek() / 1.25))
-                            sizedBox 46.0 16.0 (textf 12.0 Ui.P.text false zoomLbl)
-                            Ui.iconBtn Ui.Glyph.up (fun () -> s.Zoom.Value <- min 8.0 (s.Zoom.Peek() * 1.25))
-                            Ui.btn "Fit" (fun () -> s.Zoom.Value <- 1.0; s.PanX.Value <- 0.0; s.PanY.Value <- 0.0) ]
-                    | MoveTool ->
-                        r [ Ui.labelDim "Move layer"; Ui.vdivider ()
-                            Ui.btn "Reset position" (fun () -> let i = s.Selected.Peek() in if i >= 0 then s.Apply(Doc.setTranslate i 0.0 0.0, "reset position")) ]
-                    | TextTool ->
-                        r [ sizedBox 132.0 26.0 (Ui.textField s.TextValue "Text…" ignore)
-                            Ui.labelDim "Size"
-                            Ui.slider 92.0 8.0 200.0 (fun () -> s.TextSize.Peek()) (fun v -> s.TextSize.Value <- v)
-                            Ui.toggleBtn "Bold" (fun () -> s.TextBold.Peek()) (fun () -> s.TextBold.Value <- not (s.TextBold.Peek()))
-                            colorChip s.TextColor (fun () -> cycleColor s.TextColor) ]
-                    | ShapeTool ->
-                        r [ Ui.labelDim "Shape"
-                            Ui.segmented [ "Rect"; "Ellipse" ] (fun () -> s.ShapeKind.Peek()) (fun i -> s.ShapeKind.Value <- i)
-                            Ui.labelDim "Fill"; colorChip s.ShapeColor (fun () -> cycleColor s.ShapeColor) ]
-                    | GradientTool ->
-                        r [ Ui.labelDim "Gradient"
-                            colorChip s.GradStart (fun () -> cycleColor s.GradStart)
-                            colorChip s.GradEnd (fun () -> cycleColor s.GradEnd)
-                            Ui.segmented [ "Horiz"; "Vert" ] (fun () -> s.GradDir.Peek()) (fun i -> s.GradDir.Value <- i) ]
-                    | PickTool ->
-                        r [ Ui.labelDim "Picked"; colorChip s.PickedColor ignore
-                            textf 12.0 Ui.P.text false (fun () -> let cc = s.PickedColor.Value in sprintf "#%02X%02X%02X" cc.R cc.G cc.B) ])))
-
-let view (s: AppState) : Element =
-    stack [
-        Ui.windowSurface
-            (columnA MStart CStretch 0.0 [
-                Ui.frostPane 190 (menuBar s)
-                Ui.divider ()
-                Ui.frostPane 182 (topBar s)
-                Ui.divider ()
-                Ui.frostPane 178 (toolOptions s)
-                Ui.divider ()
-                expanded 1
-                    (rowA MStart CStretch 0.0 [
-                        Ui.frostPane 150 (assistantPanel s)
-                        Ui.vdivider ()
-                        expanded 1 (canvasArea s)
-                        Ui.vdivider ()
-                        Ui.frostPane 158 (sidebar s)
-                    ])
-                Ui.divider ()
-                Ui.frostPane 196 (statusBar s)
-            ])
-        menuOverlay s
-        show (fun () -> s.DialogSig.Value.IsSome) (fun () -> dialogView s)
-    ]
+let private editor (file:DocumentFile.Document) (s:AppState) openDoc stage =
+    let path = signal file.Path
+    let status = signal "Ready"
+    let savedRoot = refSignal (s.Doc.Peek())
+    let dirty () = not (obj.ReferenceEquals(savedRoot.Value, s.Doc.Value))
+    let tab = signal 0
+    let mutable host = Unchecked.defaultof<Shell>
+    let report action =
+        try action () with
+        | :? IOException as e -> status.Value <- e.Message
+        | :? UnauthorizedAccessException as e -> status.Value <- e.Message
+        | :? FormatException as e -> status.Value <- e.Message
+        | :? ArgumentException as e -> status.Value <- e.Message
+        | :? IndexOutOfRangeException as e -> status.Value <- e.Message
+        | Failure message -> status.Value <- message
+    let choose name ext initial picker apply =
+        let opts = { InitialDirectory = Path.GetDirectoryName(path.Peek()); InitialName = initial
+                     Filters = [| { Label = name; Patterns = [| "*." + ext |] } |] }
+        picker host opts (Option.iter (fun p -> report (fun () -> apply p)))
+    let saveTo p =
+        DocumentFile.save p file (s.Doc.Peek())
+        savedRoot.Value <- s.Doc.Peek()
+        path.Value <- p; status.Value <- "Saved " + Path.GetFileName p
+    let saveAs () = choose "Image document (*.imed)" "imed" (Path.GetFileName(path.Peek())) saveFile saveTo
+    let save () = report (fun () -> saveTo (path.Peek()))
+    let openFileDialog () =
+        let pick () = choose "Image document (*.imed)" "imed" "" openFile (DocumentFile.load >> openDoc)
+        if not (dirty ()) then pick () else
+            host.ShowDialog(fun () ->
+                let discard = button "Discard and open" enabled (fun () -> host.Dismiss(); pick ())
+                let cancel = button "Cancel" enabled host.Dismiss
+                { Content = dialogCard "Unsaved edits" (label "Open another document without saving these changes?") [cancel.Element;discard.Element]
+                  FocusOrder = [cancel;discard]; OnAccept = Some host.Dismiss; OnDismiss = ignore })
+    let export () =
+        choose "PNG image (*.png)" "png" (Path.GetFileNameWithoutExtension(path.Peek()) + ".png") saveFile (fun p ->
+            Export.renderToFile file.Config (s.Doc.Peek()) (Some p) |> ignore
+            status.Value <- "Exported " + Path.GetFileName p)
+    let adjust spec = adjustmentDialog host s spec
+    let item n act = Command(Wisp.Tk86Menus.label n, act)
+    let shortcut n key shift action =
+        let chord = { Text = (if shift then "Ctrl+Shift+" else "Ctrl+") + string (Char.ToUpperInvariant key)
+                      KeySym = uint32 key; Ctrl = true; Shift = shift; Alt = false }
+        let l = { Wisp.Tk86Menus.label n with Shortcut = Some chord }
+        Command(l, action)
+    let menuTitle n = { Wisp.Tk86Menus.label n with Underline = Some 0 }
+    let filters = [for spec in adjustments -> item spec.Title (fun () -> adjust spec)]
+    let menus =
+        [menu (menuTitle "File") [shortcut "Open…" 'o' false openFileDialog; shortcut "Save" 's' false save; shortcut "Save as…" 's' true saveAs; Separator; item "Export PNG…" export]
+         menu (menuTitle "Edit") [shortcut "Undo" 'z' false s.Undo; shortcut "Redo" 'z' true s.Redo; Separator
+                                  item "Duplicate layer" (fun () -> s.Apply(Doc.duplicateLayer (s.Selected.Peek()), "duplicate"))]
+         menu (menuTitle "Filters") filters
+         menu (menuTitle "View") [item "Zoom in" (zoomBy s 1.25); item "Zoom out" (zoomBy s 0.8); item "Fit image" (fit s)]]
+    shell menus (fun shellHost ->
+        host <- shellHost
+        let strip = toolbar [
+            for t,name in [HandTool,"Hand";MoveTool,"Move";TextTool,"Text";ShapeTool,"Shape";GradientTool,"Gradient";PickTool,"Sample"] do
+                radio name t s.CurrentTool
+            gap ()
+            (button "Undo" (fun () -> s.HistTick.Value |> ignore; not s.History.CanUndo) s.Undo).Element
+            (button "Redo" (fun () -> s.HistTick.Value |> ignore; not s.History.CanRedo) s.Redo).Element
+            btn "Open…" openFileDialog; btn "Save as…" saveAs; btn "Export PNG…" export ]
+        let pane = widthBox 312. (padding 6. (columnA MStart CStretch 5. [
+            rowA MStart CCenter 6. [radio "Inspector" 0 tab; radio "Assistant" 1 tab]
+            expanded 1 (dyn (fun () -> tab.Value) (fun () -> if tab.Peek() = 0 then inspector s adjust else assistantPanel s)) ]))
+        let footer = statusBar [
+            { Text = (fun () -> Path.GetFileName(path.Value) + "   •   " + status.Value + (if dirty () then "   •   Modified" else "")); Width = None }
+            { Text = (fun () -> sprintf "%d × %d px" s.Cfg.W s.Cfg.H); Width = Some 140. }
+            { Text = (fun () -> sprintf "%d layers" (Doc.layerCount s.Doc.Value)); Width = Some 100. }
+            { Text = (fun () -> sprintf "%.0f%%" (s.Zoom.Value * 100.)); Width = Some 80. } ]
+        let body = background Surfaces.face (columnA MStart CStretch 0. [
+            strip; toolOptions s
+            expanded 1 (rowA MStart CStretch 0. [expanded 1 (Surfaces.frame Surfaces.Sunken (canvasView s)); pane])
+            footer ])
+        body.OnPreviewKeyDown <- Some(fun _ sym shift ctrl alt ->
+            if ctrl && not (shift || alt) && (sym = uint32 'y' || sym = uint32 'Y') then s.Redo(); true else false)
+        match stage with
+        | Some "chat" -> tab.Value <- 1; s.ChatInput.Value <- "make it vintage"; s.SendChat()
+        | Some "menu" -> host.PostMenu (At(strip, 72., 0.)) filters
+        | Some tool ->
+            match tool with
+            | "text" -> s.CurrentTool.Value <- TextTool | "shape" -> s.CurrentTool.Value <- ShapeTool
+            | "gradient" -> s.CurrentTool.Value <- GradientTool | "pick" -> s.CurrentTool.Value <- PickTool; s.SamplePixel(float s.Cfg.W/2., float s.Cfg.H/2.)
+            | _ -> adjustments |> List.tryFind (fun a -> a.Name = tool) |> Option.iter adjust
+        | None -> ()
+        body)
 
 // ── headless verification of edit + history logic ────────
 let private selfTest (loaded: Layer) : int =
@@ -695,63 +609,22 @@ let private selfTest (loaded: Layer) : int =
     printfn "Rbt.ImageEdit.App: %d passed, %d failed" ok bad
     if bad = 0 then 0 else 1
 
-// Headless GL render (EGL pbuffer, llvmpipe) → PNG, so --shotgl shows the real ShaderFill + frost.
-let private writePng (fb: Framebuffer) (outPath: string) =
-    let n = fb.W * fb.H
-    let bytes = Array.zeroCreate<byte> (n * 4)
-    let span = fb.Px.Span
-    for i in 0 .. n - 1 do
-        let cc = Color.fromPremul (Pixel.toColor span.[i])
-        let o = i * 4
-        bytes.[o] <- cc.B; bytes.[o + 1] <- cc.G; bytes.[o + 2] <- cc.R; bytes.[o + 3] <- cc.A
-    let psi = ProcessStartInfo("ffmpeg")
-    psi.UseShellExecute <- false; psi.RedirectStandardInput <- true; psi.RedirectStandardError <- true
-    [ "-y"; "-f"; "rawvideo"; "-pixel_format"; "bgra"; "-video_size"; sprintf "%dx%d" fb.W fb.H; "-i"; "pipe:0"; "-frames:v"; "1"; outPath ]
-    |> List.iter psi.ArgumentList.Add
-    let p = Process.Start psi
-    p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length); p.StandardInput.BaseStream.Flush(); p.StandardInput.Close()
-    p.StandardError.ReadToEnd() |> ignore; p.WaitForExit()
-
-let private shotGl (w: int) (h: int) (root: unit -> Element) (outPath: string) =
-    Scheduler.requestFrame <- ignore
-    let mutable rootEl = Unchecked.defaultof<Element>
-    createRoot (fun _ -> rootEl <- root ()) |> ignore
-    rootEl.Layout(BoxConstraints.tightWH (float w) (float h))
-    flushLayout ()
-    let cmds = Clear Color.black :: rootEl.Paint(0.0, 0.0)
-    let fb = Rbt.Renderer.Scene.render (GlBackend.create ()) w h cmds
-    writePng fb outPath
-
 [<EntryPoint>]
 let main argv =
     let args = Array.toList argv
-    let docPath = args |> List.tryFind (fun (a: string) -> a.EndsWith ".imed") |> Option.defaultValue "docs/compose.imed"
-    let cfg, loaded = Sexp.loadDoc (File.ReadAllText docPath)
-    if List.contains "--selftest" args then
-        selfTest loaded
-    else
-        let state = AppState(cfg, Doc.normalize loaded, List.contains "--shot" args || List.contains "--shotgl" args)
-        // stage the editor for a screenshot (works for both --shot and --shotgl): set a tool, open a
-        // menu / dialog, or run a chat turn from the 3rd arg.
-        (match args with
-         | _ :: _ :: "menu" :: _ -> state.MenuOpen.Value <- 2
-         | _ :: _ :: "chat" :: _ -> state.ChatInput.Value <- "make it vintage"; state.SendChat()
-         | _ :: _ :: "shape" :: _ -> state.CurrentTool.Value <- ShapeTool
-         | _ :: _ :: "text" :: _ -> state.CurrentTool.Value <- TextTool
-         | _ :: _ :: "gradient" :: _ -> state.CurrentTool.Value <- GradientTool
-         | _ :: _ :: "pick" :: _ -> state.CurrentTool.Value <- PickTool; state.SamplePixel(float cfg.W * 0.5, float cfg.H * 0.4)
-         | _ :: _ :: which :: _ -> adjustments |> List.tryFind (fun a -> a.Name = which) |> Option.iter (fun spec -> state.OpenDialog(spec, 0))
-         | _ -> ())
-        match args with
-        | "--shotgl" :: out :: _ ->
-            shotGl 1400 900 (fun () -> view state) out
-            printfn "wrote %s (GL)" out
-            0
-        | "--shot" :: out :: _ ->
-            Wisp.Host.shot 1400 900 (fun () -> view state) out
-            printfn "wrote %s" out
-            0
-        | _ ->
-            Wisp.Host.keyHandler.Value <- state.OnKey
-            Wisp.Host.run "Rbt.ImageEdit" 1400 900 (fun () -> view state)
-            0
+    let docPath = args |> List.tryFind (fun a -> a.EndsWith(".imed", StringComparison.OrdinalIgnoreCase))
+                       |> Option.defaultWith (fun () -> let local = "docs/compose.imed" in if File.Exists local then local else Path.Combine(__SOURCE_DIRECTORY__, "../../", local))
+    let document = DocumentFile.load docPath
+    if List.contains "--selftest" args then selfTest document.Root else
+    let shot = match args with "--shot" :: p :: _ -> Some p | _ -> None
+    let stage = match args with "--shot" :: _ :: v :: _ when not (v.EndsWith(".imed")) -> Some v | _ -> None
+    let root () =
+        let current = refSignal document
+        dyn (fun () -> current.Value) (fun () ->
+            let file = current.Peek()
+            let state = AppState(file.Config, file.Root, shot.IsSome)
+            editor file state (fun doc -> Focus.blur(); current.Value <- doc) stage)
+    match shot with
+    | Some path -> Wisp.Host.shot 1200 760 root path; printfn "Wrote %s" path
+    | None -> Wisp.Host.run "Rbt.ImageEdit" 1200 760 root
+    0
